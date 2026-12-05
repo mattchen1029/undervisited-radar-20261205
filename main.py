@@ -1,19 +1,42 @@
-"""Undervisited Radar: rank the next Roblox breakout.
+"""Rank the next Roblox breakout from a single snapshot.
 
-Reads one snapshot of Roblox game records and writes a ranked list of at most
-10 eligible game ids (visits < 25,000) most likely to pass 100,000 visits
-within the 30 days after the snapshot.
+Reads one snapshot ({"snapshot_date": ..., "games": [...]}) and writes
+{"ranked": [...]}: up to ten games with under 25,000 total visits that
+look most likely to pass 100,000 visits in the 30 days after the
+snapshot, most likely first. An empty list is a legitimate answer --
+that is what a week with no breakout in it should produce.
 
-I/O: reads /input/<id>.in, writes /output/<id>.out (argv[1]/argv[2] override
-for local runs). Answer JSON: {"ranked": ["g123", ...]}.
+By default the snapshot comes from /input/<id>.in and the answer goes
+to /output/<id>.out. Passing paths on the command line overrides both,
+which is convenient for local checks:
+    python3 main.py case.in case.out
 
-Method: a random forest (200 trees, fitted offline on the kit's 12 public
-practice snapshots) scores every eligible game from its 14-day daily-visits
-trend, favorites share, session length, age and spike behaviour. A week whose
-platform-wide median growth is clearly negative with few growing games is
-treated as a no-breakout week and answered with an empty list. Otherwise the
-games scoring at least 0.20 are listed, strongest first (at least the top 3,
-at most 10). Output is fully deterministic.
+How the ranking works
+---------------------
+Each eligible game gets a breakout probability from a small random
+forest (weights.json) fitted offline on the kit's twelve public
+practice snapshots. The forest reads:
+
+* the shape of the last fourteen days -- log growth over the whole
+  window, over the last week and over the last three days, whether
+  growth is speeding up or fading, how steadily it climbs, and how the
+  newest days compare with the week before;
+* staying power -- the share of visits that became favourites, and
+  the average session length;
+* age and launch shape -- fresh launches, one-day spikes, how long
+  ago the peak day was, and days with no visits at all;
+* runway -- how much of the gap to 100,000 visits the current daily
+  pace would cover in thirty days.
+
+The week itself is judged too. When the typical game's last week of
+visits sits well below its first week and the median trend is falling,
+the snapshot is treated as a no-breakout week and the answer is empty:
+in such a week every named game only costs points.
+
+Games whose probability clears 0.2 are listed strongest first, at
+least the best two and at most ten. Ties break on the game id, so the
+same snapshot always yields the same bytes. Python 3.13 standard
+library only; no network, no randomness at run time.
 """
 
 import json
@@ -22,159 +45,224 @@ import os
 import statistics
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-THRESHOLD = 0.20
-MIN_PICKS = 3
+BASE = os.path.dirname(os.path.abspath(__file__))
+
+CUT = 0.2          # forest probability needed to be named
+MIN_PICKS = 2      # always name at least the best two
 MAX_PICKS = 10
-EMPTY_MED_SLOPE = -0.008
-EMPTY_SHARE_POS = 0.235
+ELIGIBLE_UNDER = 25000
+TARGET = 100000
+
+# A week counts as a no-breakout week when the median game is shrinking
+# week over week (its last seven days well below its first seven) and
+# the median log-slope is clearly negative as well. On the practice
+# snapshots the no-breakout weeks sit at a week-over-week ratio of
+# 0.86-0.89 while even the quiet weeks stay above 0.94, so 0.92 splits
+# them with room to spare.
+DEAD_RATIO = 0.92
+DEAD_SLOPE = -0.008
+
+# Feature names, in the order the forest in weights.json expects them.
+FEATURES = (
+    "log_recent", "log_visits", "slope_all", "slope_week", "slope_3d",
+    "accel", "week_ratio", "recent_ratio", "fav_share", "session_min",
+    "log_age", "is_new", "spike", "peak_age", "zero_days", "coverage",
+    "steadiness", "volatility", "last_day_ratio", "projected",
+    "rise14", "recent_share",
+)
 
 
-def _slope(vals):
-    """Log-linear slope of daily visits over the given days."""
-    n = len(vals)
+def _avg(values):
+    return sum(values) / len(values) if values else 0.0
+
+
+def _trend(days):
+    """Per-day log growth rate of a run of daily visit counts."""
+    n = len(days)
     if n < 2:
         return 0.0
-    ys = [math.log(v) if v > 1 else 0.0 for v in vals]
-    mx = (n - 1) / 2.0
-    my = sum(ys) / n
-    den = sum((x - mx) ** 2 for x in range(n))
-    if den == 0:
+    logs = [math.log(v) if v > 1 else 0.0 for v in days]
+    mid = (n - 1) / 2.0
+    mean = _avg(logs)
+    denom = sum((i - mid) ** 2 for i in range(n))
+    if denom == 0:
         return 0.0
-    return sum((x - mx) * (y - my) for x, y in enumerate(ys)) / den
+    return sum((i - mid) * (y - mean) for i, y in enumerate(logs)) / denom
 
 
-def game_features(g):
-    dv = g["daily_visits"]
-    n = len(dv)
-    last = dv[-1]
-    last3 = sum(dv[-3:]) / 3.0
-    last7 = sum(dv[-7:]) / 7.0
-    prev3 = sum(dv[-6:-3]) / 3.0 if n >= 6 else last3
-    first7 = sum(dv[:7]) / 7.0
-    med = statistics.median(dv)
-    s14 = _slope(dv)
-    s7 = _slope(dv[-7:])
-    s_first = _slope(dv[:7])
-    need = 100000 - g["visits"]
-    maxday = max(dv)
-    recency = (n - 1) - dv.index(maxday)
-    zeros = sum(1 for v in dv if v == 0)
-    fav = g["favorites"] / g["visits"] if g["visits"] else 0.0
-
-    f = {}
-    f["log_last3"] = math.log10(last3) if last3 > 1 else 0.0
-    f["log_visits"] = math.log10(g["visits"]) if g["visits"] > 1 else 0.0
-    f["log_cov"] = math.log10(max(1.0, last3) * 30.0 / max(1, need))
-    f["s14"] = max(-0.3, min(0.6, s14))
-    f["s7"] = max(-0.5, min(1.5, s7))
-    f["accel"] = max(-0.5, min(1.0, s7 - s_first))
-    f["fav"] = fav
-    f["sess"] = g["avg_session_min"]
-    f["log_age"] = math.log(g["days_since_release"]) if g["days_since_release"] > 1 else 0.0
-    f["old"] = 1.0 if g["days_since_release"] >= 60 else 0.0
-    f["new"] = 1.0 if g["days_since_release"] <= 7 else 0.0
-    f["r3"] = last3 / prev3 if prev3 > 1 else last3
-    f["spike"] = maxday / med if med > 1 else maxday
-    f["recency"] = float(recency)
-    f["zeros"] = float(zeros)
-    f["last_vs_7"] = last / last7 if last7 > 1 else float(last)
-    f["w2"] = last7 / first7 if first7 > 1 else last7
-    # interactions fitted with the model
-    f["s_x_fav"] = f["s14"] * f["fav"] * 100.0
-    f["s_x_sess"] = f["s14"] * f["sess"]
-    f["s7_x_fav"] = f["s7"] * f["fav"] * 100.0
-    f["cov_x_s"] = f["log_cov"] * f["s14"]
-    f["fav2"] = f["fav"] ** 2
-    f["s14_sq"] = f["s14"] ** 2
-    f["sess_x_fav"] = f["sess"] * f["fav"]
-    f["fresh"] = 1.0 if f["recency"] <= 1 else 0.0
-    f["rising"] = 1.0 if f["last_vs_7"] > 1.1 else 0.0
-    f["need_log"] = math.log10(need) if need > 1 else 0.0
-    return f
+def _clamp(x, low, high):
+    return low if x < low else high if x > high else x
 
 
-def week_features(games):
-    slopes = []
-    tot_first = 0
-    tot_last = 0
-    for g in games:
-        dv = g["daily_visits"]
-        tot_first += sum(dv[:7])
-        tot_last += sum(dv[-7:])
-        slopes.append(_slope(dv))
-    return {
-        "med_slope": statistics.median(slopes) if slopes else 0.0,
-        "share_pos": (sum(1 for s in slopes if s > 0.1) / len(slopes)) if slopes else 0.0,
-        "platform_drift": tot_last / tot_first if tot_first > 0 else 1.0,
+def game_features(game):
+    """Turn one game record into the feature vector the forest reads."""
+    days = game["daily_visits"]
+    n = len(days)
+    visits = game["visits"]
+    gap = TARGET - visits
+    last3 = days[-3:]
+    last7 = days[-7:]
+    first7 = days[:7]
+    prev3 = days[-6:-3] if n >= 6 else last3
+
+    mean_recent = _avg(last3)
+    mean_week = _avg(last7)
+    mean_first = _avg(first7)
+    mean_prev3 = _avg(prev3)
+    mean_all = _avg(days)
+    median_day = statistics.median(days)
+    peak = max(days)
+    peak_age = (n - 1) - days.index(peak)
+    fav_share = game["favorites"] / visits if visits else 0.0
+
+    slope_all = _clamp(_trend(days), -0.3, 0.6)
+    slope_week = _clamp(_trend(last7), -0.5, 1.5)
+    slope_3d = _clamp(_trend(last3), -0.5, 1.5)
+    accel = _clamp(slope_week - _trend(first7), -0.5, 1.0)
+
+    def _share_of_rises(run):
+        steps = len(run) - 1
+        if steps <= 0:
+            return 0.0
+        return sum(1 for a, b in zip(run, run[1:]) if b > a) / steps
+
+    if mean_week > 0:
+        jitter = statistics.pstdev(last7) if len(last7) > 1 else 0.0
+        volatility = _clamp(jitter / mean_week, 0.0, 3.0)
+    else:
+        volatility = 0.0
+
+    def _log_ratio(a, b):
+        if a <= 0 or b <= 0:
+            return 0.0
+        return _clamp(math.log(a / b), -2.0, 2.0)
+
+    def _runway(pace):
+        if gap <= 0:
+            return 0.0
+        return math.log10(30.0 * max(1.0, pace) / max(1, gap))
+
+    vals = {
+        "log_recent": math.log10(mean_recent) if mean_recent > 1 else 0.0,
+        "log_visits": math.log10(visits) if visits > 1 else 0.0,
+        "slope_all": slope_all,
+        "slope_week": slope_week,
+        "slope_3d": slope_3d,
+        "accel": accel,
+        "week_ratio": _log_ratio(mean_week, mean_first),
+        "recent_ratio": _log_ratio(mean_recent, mean_prev3),
+        "fav_share": fav_share,
+        "session_min": game["avg_session_min"],
+        "log_age": math.log(game["days_since_release"])
+        if game["days_since_release"] > 1 else 0.0,
+        "is_new": 1.0 if game["days_since_release"] <= 7 else 0.0,
+        "spike": peak / median_day if median_day > 1 else float(peak),
+        "peak_age": float(peak_age),
+        "zero_days": float(sum(1 for v in days if v == 0)),
+        "coverage": _runway(mean_recent),
+        "steadiness": _share_of_rises(last7),
+        "volatility": volatility,
+        "last_day_ratio": days[-1] / mean_week
+        if mean_week > 1 else float(days[-1]),
+        "projected": _runway(mean_week),
+        "rise14": _share_of_rises(days),
+        "recent_share": _clamp(mean_recent / mean_all, 0.0, 5.0)
+        if mean_all > 0 else 0.0,
     }
+    return [vals[name] for name in FEATURES]
 
 
-def load_forest(path):
-    with open(path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
-    return data["features"], data["trees"]
+def platform_drift(games):
+    """Median log-slope and median week-over-week ratio across games.
 
-
-def forest_score(features, trees, vec):
-    total = 0.0
-    for nodes in trees:
-        i = 0
-        while True:
-            node = nodes[i]
-            if node[0] == -1:
-                total += node[1]
-                break
-            if vec[node[0]] <= node[1]:
-                i = node[2]
-            else:
-                i = node[3]
-    return total / len(trees)
-
-
-def rank(snapshot):
-    games = snapshot["games"]
-    wk = week_features(games)
-    if wk["med_slope"] < EMPTY_MED_SLOPE and wk["share_pos"] < EMPTY_SHARE_POS:
-        return []
-    feat_names, trees = load_forest(os.path.join(HERE, "weights.json"))
-    scored = []
+    The ratio is (last week's visits) / (first week's visits) for the
+    typical game: it shows whether the platform as a whole is sliding
+    before any single game's trend is judged.
+    """
+    slopes = []
+    ratios = []
     for g in games:
-        if g["visits"] >= 25000:
+        days = g["daily_visits"]
+        slopes.append(_trend(days))
+        first = sum(days[:7])
+        last = sum(days[-7:])
+        if first > 0:
+            ratios.append(last / first)
+    if not slopes:
+        return 0.0, 1.0
+    return statistics.median(slopes), (
+        statistics.median(ratios) if ratios else 1.0)
+
+
+class Forest:
+    """A forest stored as flat node lists.
+
+    A node is [feature, threshold, left, right] for a split, or
+    [-1, probability] for a leaf. Averaging the trees' probabilities
+    gives the forest's breakout probability.
+    """
+
+    def __init__(self, path):
+        with open(path, "r", encoding="utf-8") as fh:
+            model = json.load(fh)
+        if list(model["features"]) != list(FEATURES):
+            raise ValueError("weights.json features do not match main.py")
+        self.trees = model["trees"]
+
+    def probability(self, vec):
+        total = 0.0
+        for tree in self.trees:
+            i = 0
+            while True:
+                node = tree[i]
+                if node[0] == -1:
+                    total += node[1]
+                    break
+                i = node[2] if vec[node[0]] <= node[1] else node[3]
+        return total / len(self.trees)
+
+
+def rank_games(snapshot):
+    games = snapshot["games"]
+    median_slope, median_ratio = platform_drift(games)
+    if median_ratio < DEAD_RATIO and median_slope < DEAD_SLOPE:
+        return []
+    forest = Forest(os.path.join(BASE, "weights.json"))
+    scored = []
+    for game in games:
+        if game["visits"] >= ELIGIBLE_UNDER:
             continue
-        f = game_features(g)
-        vec = [f[name] for name in feat_names]
-        scored.append((forest_score(feat_names, trees, vec), g["id"]))
-    # strongest first; id breaks ties so the output is deterministic
-    scored.sort(key=lambda p: (-p[0], p[1]))
-    picks = [gid for p, gid in scored if p >= THRESHOLD][:MAX_PICKS]
+        scored.append((forest.probability(game_features(game)), game["id"]))
+    scored.sort(key=lambda pair: (-pair[0], pair[1]))
+    picks = [gid for prob, gid in scored if prob >= CUT][:MAX_PICKS]
     if len(picks) < MIN_PICKS:
         picks = [gid for _, gid in scored[:MIN_PICKS]]
     return picks
 
 
-def find_input():
+def _resolve_paths():
     if len(sys.argv) > 1:
         return sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else None)
-    in_dir = "/input"
-    names = sorted(n for n in os.listdir(in_dir) if n.endswith(".in"))
+    names = sorted(n for n in os.listdir("/input") if n.endswith(".in"))
     if not names:
         raise FileNotFoundError("no .in file in /input")
-    return os.path.join(in_dir, names[0]), None
+    return os.path.join("/input", names[0]), None
 
 
 def main():
-    in_path, out_arg = find_input()
+    in_path, out_arg = _resolve_paths()
     with open(in_path, "r", encoding="utf-8") as fh:
         snapshot = json.load(fh)
-    ranked = rank(snapshot)
-    answer = json.dumps({"ranked": ranked}, separators=(",", ":"))
+    answer = json.dumps({"ranked": rank_games(snapshot)},
+                        separators=(",", ":"))
     if out_arg:
         out_path = out_arg
     else:
-        case_id = os.path.splitext(os.path.basename(in_path))[0]
-        out_path = os.path.join("/output", case_id + ".out")
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        case = os.path.splitext(os.path.basename(in_path))[0]
+        out_path = os.path.join("/output", case + ".out")
+    parent = os.path.dirname(out_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as fh:
         fh.write(answer + "\n")
 
