@@ -33,10 +33,30 @@ visits sits well below its first week and the median trend is falling,
 the snapshot is treated as a no-breakout week and the answer is empty:
 in such a week every named game only costs points.
 
+A quiet week gets a different treatment again. When the platform is
+drifting down but not dead -- the median week-over-week ratio below
+1.00 yet above the no-breakout line -- only two to four games break
+out, and the forest's blind spot shows: it ranks one- or two-day-old
+launches at the top, because their zero-filled days inflate the weekly
+slope to over 1.2, while the real breakouts are steady growers with
+three or more days of history. On the practice snapshots none of the
+36 such short-history games in a quiet week broke out, so in a quiet
+week a game with at most two days of visits has its probability cut
+to 30%, and the list is capped at four picks: with so few breakouts
+in the week, a long tail of wrong picks only dilutes the score. The
+cut does not apply in normal or viral weeks, where short-history
+launches do break out. In a quiet week the probability is also
+weighted by the game's absolute recent level (the log of its
+last-three-days pace): when growth is slow everywhere, a game already
+running at a thousand visits a day is further along toward 100,000
+than a slower game with the same growth rate, so level separates the
+steady breakouts from mid-level lookalikes that merely grow fast.
+
 Games whose probability clears 0.2 are listed strongest first, at
-least the best two and at most ten. Ties break on the game id, so the
-same snapshot always yields the same bytes. Python 3.13 standard
-library only; no network, no randomness at run time.
+least the best two and at most ten (four in a quiet week). Ties break
+on the game id, so the same snapshot always yields the same bytes.
+Python 3.13 standard library only; no network, no randomness at run
+time.
 """
 
 import json
@@ -61,6 +81,15 @@ TARGET = 100000
 # them with room to spare.
 DEAD_RATIO = 0.92
 DEAD_SLOPE = -0.008
+
+# A week counts as quiet when it is not dead but the platform is still
+# drifting down: ratio below 1.00. Practice quiet weeks sit at
+# 0.95-0.98, normal weeks at 1.03 and up, viral weeks at 1.22 and up,
+# so 1.00 splits quiet from normal with room on both sides.
+QUIET_RATIO = 1.00
+QUIET_CAP = 4      # quiet weeks hold 2-4 breakouts; a long list dilutes
+SPARSE_DAYS = 2    # games with this few days of visits are unproven
+SPARSE_PENALTY = 0.3  # probability multiplier for such games, quiet weeks only
 
 # Feature names, in the order the forest in weights.json expects them.
 FEATURES = (
@@ -92,6 +121,11 @@ def _trend(days):
 
 def _clamp(x, low, high):
     return low if x < low else high if x > high else x
+
+
+def _active_days(game):
+    """Days in the window with at least one visit."""
+    return sum(1 for v in game["daily_visits"] if v > 0)
 
 
 def game_features(game):
@@ -227,14 +261,26 @@ def rank_games(snapshot):
     median_slope, median_ratio = platform_drift(games)
     if median_ratio < DEAD_RATIO and median_slope < DEAD_SLOPE:
         return []
+    quiet = median_ratio < QUIET_RATIO
     forest = Forest(os.path.join(BASE, "weights.json"))
     scored = []
     for game in games:
         if game["visits"] >= ELIGIBLE_UNDER:
             continue
-        scored.append((forest.probability(game_features(game)), game["id"]))
+        vec = game_features(game)
+        prob = forest.probability(vec)
+        if quiet:
+            if _active_days(game) <= SPARSE_DAYS:
+                prob *= SPARSE_PENALTY
+            # Level weight: log10 of the last-three-days pace, the
+            # first feature in the vector. In a slow week a game
+            # already running hot is further toward 100,000 than a
+            # slower game growing at the same rate.
+            prob *= vec[0]
+        scored.append((prob, game["id"]))
     scored.sort(key=lambda pair: (-pair[0], pair[1]))
-    picks = [gid for prob, gid in scored if prob >= CUT][:MAX_PICKS]
+    cap = QUIET_CAP if quiet else MAX_PICKS
+    picks = [gid for prob, gid in scored if prob >= CUT][:cap]
     if len(picks) < MIN_PICKS:
         picks = [gid for _, gid in scored[:MIN_PICKS]]
     return picks
