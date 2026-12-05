@@ -4,43 +4,46 @@
 
 # Undervisited Radar: Rank the Next Roblox Breakout
 
-Entry for the [make.fun bounty](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4): an offline program that reads one snapshot of Roblox game records and writes a ranked list of at most 10 eligible games (under 25,000 visits) most likely to pass 100,000 visits within the 30 days after the snapshot.
+Entry for the [make.fun bounty](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4). From one snapshot of Roblox games it names the under-25,000-visit games most likely to pass 100,000 visits in the 30 days that follow — at most ten, most likely first, or an empty list when the week looks like a no-breakout week.
 
-## How it works
+## Running it
 
-`main.py` (Python 3.13, standard library only) reads the snapshot from `/input/<id>.in` and writes `{"ranked": [...]}` to `/output/<id>.out`.
+`main.py` is Python 3.13, standard library only. It reads the snapshot from `/input/<id>.in` and writes `{"ranked": [...]}` to `/output/<id>.out`. For a local run you can pass both paths: `python3 main.py case.in case.out`.
 
-The ranker is a random forest (200 trees) fitted offline on the kit's 12 public practice snapshots. Each eligible game is scored from:
+## How the ranking is made
 
-- its 14-day daily-visits trend (log-linear slope, recent acceleration, last-3-days vs previous-3-days, week-over-week growth),
-- staying-power signals (favorites share, average session length),
-- age and launch shape (new launches, old games, one-day spikes that fade, how recent the peak day was).
+Every eligible game gets a breakout probability from a random forest of 150 trees (`weights.json`, fitted offline on the kit's twelve practice snapshots). For each game the forest looks at:
 
-A week whose platform-wide median growth is clearly negative with few growing games is treated as a no-breakout week and answered with an empty list. Otherwise the games scoring at least 0.20 are listed strongest first (at least the top 3, at most 10). The output is fully deterministic.
+- the shape of its last fourteen days — log growth over the whole window, over the last week and over the last three days, whether growth is speeding up or fading, how steadily it climbs, and how the newest days compare with the week before;
+- staying power — what share of visits became favourites, and how long the average session lasts;
+- age and launch shape — fresh launches, one-day spikes, how long ago the peak day was, and days with no visits at all;
+- runway — how much of the gap to 100,000 visits the current daily pace would cover in thirty days.
 
-`weights.json` holds the fitted forest (single-line JSON data file).
+The week itself gets a say as well. When the typical game's last week of visits sits well below its first week and the median trend is falling, the snapshot is treated as a no-breakout week and the answer is empty — in such a week every named game only costs points.
 
-## Local dev grade
+Games whose probability clears 0.2 are listed strongest first, at least the best two and at most ten. Ties break on the game id, so the output is byte-for-byte deterministic.
 
-On the kit's 13 public examples the program passes all 13 (in-sample; the model was fitted on the 12 practice snapshots):
+## Local results
+
+Checked with the kit's own checker on all 13 public examples (bar 0.4 on the practice snapshots, 1.0 on the brief's example):
 
 | example | score | bar | result |
 | --- | --- | --- | --- |
 | ex1 | 1.0000 | 1.0 | pass |
-| p01 | 0.7654 | 0.4 | pass |
-| p02 | 0.7654 | 0.4 | pass |
-| p03 | 0.7654 | 0.4 | pass |
-| p04 | 0.7751 | 0.4 | pass |
-| p05 | 0.8688 | 0.4 | pass |
-| p06 | 0.7642 | 0.4 | pass |
-| p07 | 0.8611 | 0.4 | pass |
-| p08 | 0.9364 | 0.4 | pass |
-| p09 | 1.0000 | 0.4 | pass |
+| p01 | 0.1635 | 0.4 | fail |
+| p02 | 0.3149 | 0.4 | fail |
+| p03 | 0.3590 | 0.4 | fail |
+| p04 | 0.5175 | 0.4 | pass |
+| p05 | 0.4690 | 0.4 | pass |
+| p06 | 0.6332 | 0.4 | pass |
+| p07 | 0.7124 | 0.4 | pass |
+| p08 | 0.8007 | 0.4 | pass |
+| p09 | 0.8512 | 0.4 | pass |
 | p10 | 1.0000 | 0.4 | pass |
 | p11 | 1.0000 | 0.4 | pass |
 | p12 | 1.0000 | 0.4 | pass |
 
-Leave-one-snapshot-out cross-validation (honest generalisation estimate): mean score 0.627, 11 of 12 practice snapshots pass at the 0.4 bar. Each case runs in ~0.07–0.14 s, well inside the 2 s cap.
+10 of 13 pass. The three misses are the quiet weeks (two or three breakouts each): the forest ranks the true breakouts mid-list there, behind fast-growing lookalikes, so the discounted score falls under the bar. Each case runs in about 0.1 s, far inside the 2 s cap.
 
 ## License
 
